@@ -11,7 +11,7 @@ import React, { useCallback, useLayoutEffect, useEffect, useState } from "react"
 import ReactDOM from "react-dom";
 
 import { useMountEffect } from "./hooks";
-import { Vector3, geometry_msgs__Twist, geometry_msgs__TwistStamped } from "./types";
+import { Vector3, geometry_msgs__TwistStamped } from "./types";
 
 // 设置菜单
 type Config = {
@@ -20,6 +20,7 @@ type Config = {
   publishRate: number;
   maxLinearSpeed: number;
   maxAngularSpeed: number;
+  frameId: string;
 };
 
 function buildSettingsTree(config: Config, topics: readonly Topic[]): SettingsTreeNodes {
@@ -41,16 +42,41 @@ function buildSettingsTree(config: Config, topics: readonly Topic[]): SettingsTr
         value: config.messageSchema || "Not set",
         error: !config.messageSchema ? "Message schema not found" : 
                !config.messageSchema || ![
-                 TWIST_SCHEMA_ROS_1,
-                 TWIST_SCHEMA_ROS_2,
                  TWIST_SCHEMA_STAMPED_ROS_1,
                  TWIST_SCHEMA_STAMPED_ROS_2,
-               ].includes(config.messageSchema) ? "Topic is not a Twist message type" : undefined,
+               ].includes(config.messageSchema) ? "Topic is not a TwistStamped message type" : undefined,
         readonly: true,
       },
-      publishRate: { label: "Publish rate", input: "number", value: config.publishRate },
-      maxLinearSpeed: { label: "Max linear", input: "number", value: config.maxLinearSpeed },
-      maxAngularSpeed: { label: "Max angular", input: "number", value: config.maxAngularSpeed },
+      publishRate: { 
+        label: "Publish rate", 
+        input: "number", 
+        value: config.publishRate,
+        step: 1,
+        min: 1,
+        max: 100
+      },
+      maxLinearSpeed: { 
+        label: "Max linear", 
+        input: "number", 
+        value: config.maxLinearSpeed,
+        step: 0.01,
+        min: 0,
+        max: 10
+      },
+      maxAngularSpeed: { 
+        label: "Max angular", 
+        input: "number", 
+        value: config.maxAngularSpeed,
+        step: 0.01,
+        min: 0,
+        max: 10
+      },
+      frameId: {
+        label: "Frame ID",
+        input: "string",
+        value: config.frameId,
+        placeholder: "px4_body",
+      },
     },
   };
 
@@ -58,24 +84,23 @@ function buildSettingsTree(config: Config, topics: readonly Topic[]): SettingsTr
 }
 
 // ros1
-const TWIST_SCHEMA_ROS_1 = "geometry_msgs/Twist";
 const TWIST_SCHEMA_STAMPED_ROS_1 = "geometry_msgs/TwistStamped";
 
 // ros2
 const TWIST_SCHEMA_STAMPED_ROS_2 = "geometry_msgs/msg/TwistStamped";
-const TWIST_SCHEMA_ROS_2 = "geometry_msgs/msg/Twist";
 
 function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): JSX.Element {
   // 配置
   const [config, setConfig] = useState<Config>(() => {
     const partialConfig = context.initialState as Config;
-    const { publishRate = 20, maxLinearSpeed = 0.2, maxAngularSpeed = 0.2, ...rest } = partialConfig;
+    const { publishRate = 20, maxLinearSpeed = 0.2, maxAngularSpeed = 0.2, frameId = "px4_body", ...rest } = partialConfig;
 
     return {
       ...rest,
       publishRate,
       maxLinearSpeed,
       maxAngularSpeed,
+      frameId,
     };
   });
 
@@ -99,6 +124,22 @@ function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): 
   // Second joystick for altitude and rotation control
   const nextCmdPt2 = React.useRef<[number, number] | null>(null);
   const nextCmdIntervalId2 = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  
+  // Keyboard controls state
+  const keyboardState = React.useRef({
+    w: false, // forward
+    s: false, // backward
+    a: false, // left
+    d: false, // right
+    q: false, // up
+    e: false, // down
+    z: false, // yaw left
+    c: false, // yaw right
+  });
+
+  // Timeout for stopping publishing
+  const stopTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastInputTimeRef = React.useRef<number>(0);
 
   const [renderDone, setRenderDone] = useState<(() => void) | undefined>();
   const nippleManagerRef = React.useRef<nipplejs.JoystickManager | null>(null);
@@ -146,6 +187,17 @@ function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): 
         const newConfig = { ...previous };
         set(newConfig, action.payload.path.slice(1), action.payload.value);
 
+        // Ensure numeric values are properly converted
+        if (typeof newConfig.publishRate === 'string') {
+          newConfig.publishRate = parseFloat(newConfig.publishRate) || 20;
+        }
+        if (typeof newConfig.maxLinearSpeed === 'string') {
+          newConfig.maxLinearSpeed = parseFloat(newConfig.maxLinearSpeed) || 0.2;
+        }
+        if (typeof newConfig.maxAngularSpeed === 'string') {
+          newConfig.maxAngularSpeed = parseFloat(newConfig.maxAngularSpeed) || 0.2;
+        }
+
         if (newConfig.publishRate < 1) {
           newConfig.publishRate = 1;
         }
@@ -173,59 +225,74 @@ function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): 
     [topics],
   );
 
+  const sendZeroCommand = React.useCallback(() => {
+    const zeroMessage: geometry_msgs__TwistStamped = {
+      header: {
+        stamp: { sec: 0, nsec: 0 },
+        frame_id: config.frameId || "px4_body",
+      },
+      twist: {
+        linear: { x: 0, y: 0, z: 0 },
+        angular: { x: 0, y: 0, z: 0 },
+      },
+    };
+    if (currentTopicRef.current?.name) {
+      context.publish?.(currentTopicRef.current.name, zeroMessage);
+    }
+  }, [config, context]);
+
   const cmdMove = React.useCallback(() => {
     // Get inputs from both joysticks
     const horizontalInput = nextCmdPt.current || [0, 0];
     const altitudeInput = nextCmdPt2.current || [0, 0];
     
-    const [forward, left] = horizontalInput;
-    const [altitude, yaw] = altitudeInput;
+    const [joystickForward, joystickLeft] = horizontalInput;
+    const [joystickAltitude, joystickYaw] = altitudeInput;
+    
+    // Get keyboard inputs
+    const keys = keyboardState.current;
+    const keyboardForward = (keys.w ? 1 : 0) + (keys.s ? -1 : 0);
+    const keyboardLeft = (keys.a ? 1 : 0) + (keys.d ? -1 : 0);
+    const keyboardAltitude = (keys.q ? 1 : 0) + (keys.e ? -1 : 0);
+    const keyboardYaw = (keys.z ? 1 : 0) + (keys.c ? -1 : 0);
+    
+    // Combine joystick and keyboard inputs (joystick takes priority)
+    const forward = joystickForward !== 0 ? joystickForward : keyboardForward;
+    const left = joystickLeft !== 0 ? joystickLeft : keyboardLeft;
+    const altitude = joystickAltitude !== 0 ? joystickAltitude : keyboardAltitude;
+    const yaw = joystickYaw !== 0 ? joystickYaw : keyboardYaw;
     
     const forwardSpeed = forward * config.maxLinearSpeed;
     const leftSpeed = left * config.maxLinearSpeed;
     const altitudeSpeed = altitude * config.maxLinearSpeed;
     const yawSpeed = yaw * config.maxAngularSpeed;
 
+    // Apply PX4 body frame conversion only if frame_id is px4_body
+    const isPx4Body = (config.frameId || "px4_body").toLowerCase() === "px4_body";
+    
     const linearVec: Vector3 = {
       x: forwardSpeed,  // Forward/backward
-      y: leftSpeed,     // Left/right
-      z: altitudeSpeed, // Up/down
+      y: isPx4Body ? -leftSpeed : leftSpeed,    // Left/right (inverted for PX4 NED)
+      z: isPx4Body ? -altitudeSpeed : altitudeSpeed, // Up/down (inverted for PX4 NED)
     };
 
     const angularVec: Vector3 = {
       x: 0, // Roll (not controlled)
       y: 0, // Pitch (not controlled)
-      z: yawSpeed, // Yaw rotation
+      z: isPx4Body ? yawSpeed : -yawSpeed, // Yaw rotation (corrected for PX4 NED)
     };
 
-    let message: geometry_msgs__Twist | geometry_msgs__TwistStamped;
-    const schemaName = currentTopicRef.current?.schemaName ?? "";
-    if ([TWIST_SCHEMA_STAMPED_ROS_1, TWIST_SCHEMA_STAMPED_ROS_2].includes(schemaName)) {
-      message = {
-        header: {
-          stamp: { sec: 0, nsec: 0 },
-          frame_id: "",
-        },
-        twist: {
-          linear: linearVec,
-          angular: angularVec,
-        },
-      };
-    } else if ([TWIST_SCHEMA_ROS_1, TWIST_SCHEMA_ROS_2].includes(schemaName)) {
-      message = {
+    // Always use TwistStamped for better frame support
+    const message: geometry_msgs__TwistStamped = {
+      header: {
+        stamp: { sec: 0, nsec: 0 },
+        frame_id: config.frameId || "px4_body",
+      },
+      twist: {
         linear: linearVec,
         angular: angularVec,
-      };
-    } else {
-      console.error("Unknown message schema:", schemaName);
-      console.error("Supported schemas:", [
-        TWIST_SCHEMA_ROS_1,
-        TWIST_SCHEMA_ROS_2,
-        TWIST_SCHEMA_STAMPED_ROS_1,
-        TWIST_SCHEMA_STAMPED_ROS_2,
-      ]);
-      return;
-    }
+      },
+    };
     if (currentTopicRef.current?.name) {
       context.publish?.(currentTopicRef.current.name, message);
     }
@@ -270,7 +337,7 @@ function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): 
     // First joystick events - Horizontal movement
     nippleManagerRef.current.on("start", (_, data) => {
       startPoint = data.position;
-      nextCmdIntervalId.current = setInterval(cmdMove, 1000 / config.publishRate);
+      // cmdMove will handle starting the interval
     });
     nippleManagerRef.current.on("move", (_, data) => {
       const x = startPoint.x - data.position.x;
@@ -282,17 +349,13 @@ function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): 
       nextCmdPt.current = [resultY, resultX];
     });
     nippleManagerRef.current.on("end", () => {
-      if (nextCmdIntervalId.current) {
-        clearInterval(nextCmdIntervalId.current);
-        nextCmdIntervalId.current = null;
-      }
       nextCmdPt.current = null;
     });
 
     // Second joystick events - Altitude and rotation
     nippleManagerRef2.current.on("start", (_, data) => {
       startPoint2 = data.position;
-      nextCmdIntervalId2.current = setInterval(cmdMove, 1000 / config.publishRate);
+      // cmdMove will handle starting the interval
     });
     nippleManagerRef2.current.on("move", (_, data) => {
       const x = startPoint2.x - data.position.x;
@@ -304,10 +367,6 @@ function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): 
       nextCmdPt2.current = [resultY, resultX];
     });
     nippleManagerRef2.current.on("end", () => {
-      if (nextCmdIntervalId2.current) {
-        clearInterval(nextCmdIntervalId2.current);
-        nextCmdIntervalId2.current = null;
-      }
       nextCmdPt2.current = null;
     });
   }, [colorScheme, cmdMove, config.publishRate]);
@@ -315,6 +374,94 @@ function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): 
   useEffect(() => {
     initNipple();
   }, [initNipple]);
+
+  // Keyboard event handlers
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      if (key in keyboardState.current) {
+        keyboardState.current[key as keyof typeof keyboardState.current] = true;
+        // cmdMove will handle starting the interval
+      }
+    };
+
+    const handleKeyUp = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      if (key in keyboardState.current) {
+        keyboardState.current[key as keyof typeof keyboardState.current] = false;
+        // cmdMove will handle stopping the interval
+      }
+    };
+
+    // Add event listeners
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keyup', handleKeyUp);
+
+    // Cleanup
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keyup', handleKeyUp);
+      if (nextCmdIntervalId.current) {
+        clearInterval(nextCmdIntervalId.current);
+        nextCmdIntervalId.current = null;
+      }
+    };
+  }, [cmdMove, config.publishRate]);
+
+  // Check for input and manage publishing
+  useEffect(() => {
+    const checkInterval = setInterval(() => {
+      const horizontalInput = nextCmdPt.current || [0, 0];
+      const altitudeInput = nextCmdPt2.current || [0, 0];
+      const keys = keyboardState.current;
+      
+      const [joystickForward, joystickLeft] = horizontalInput;
+      const [joystickAltitude, joystickYaw] = altitudeInput;
+      
+      const keyboardForward = (keys.w ? 1 : 0) + (keys.s ? -1 : 0);
+      const keyboardLeft = (keys.a ? 1 : 0) + (keys.d ? -1 : 0);
+      const keyboardAltitude = (keys.q ? 1 : 0) + (keys.e ? -1 : 0);
+      const keyboardYaw = (keys.z ? 1 : 0) + (keys.c ? -1 : 0);
+      
+      const forward = joystickForward !== 0 ? joystickForward : keyboardForward;
+      const left = joystickLeft !== 0 ? joystickLeft : keyboardLeft;
+      const altitude = joystickAltitude !== 0 ? joystickAltitude : keyboardAltitude;
+      const yaw = joystickYaw !== 0 ? joystickYaw : keyboardYaw;
+      
+      const hasInput = forward !== 0 || left !== 0 || altitude !== 0 || yaw !== 0;
+      
+      if (hasInput) {
+        // Update last input time
+        lastInputTimeRef.current = Date.now();
+        
+        // Clear any existing timeout
+        if (stopTimeoutRef.current) {
+          clearTimeout(stopTimeoutRef.current);
+          stopTimeoutRef.current = null;
+        }
+        
+        // Start publishing if not already
+        if (!nextCmdIntervalId.current) {
+          nextCmdIntervalId.current = setInterval(cmdMove, 1000 / config.publishRate);
+        }
+      } else if (nextCmdIntervalId.current) {
+        // No input - check if we should stop
+        const timeSinceLastInput = Date.now() - lastInputTimeRef.current;
+        if (timeSinceLastInput > 200) {
+          // Send zero command before stopping
+          sendZeroCommand();
+          
+          // Stop publishing
+          clearInterval(nextCmdIntervalId.current);
+          nextCmdIntervalId.current = null;
+        }
+      }
+    }, 50); // Check every 50ms
+
+    return () => {
+      clearInterval(checkInterval);
+    };
+  }, [cmdMove, config.publishRate, sendZeroCommand]);
 
   useEffect(() => {
     const tree = buildSettingsTree(config, topics);
@@ -357,8 +504,15 @@ function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): 
       // It is up to you to determine the correct action when state has not changed.
       // 当状态没有改变时，由你来决定正确的动作。
 
-      // Show all topics, not just twist topics, to allow more flexibility
-      setTopics(renderState.topics ?? []);
+      // Show only TwistStamped topics for better frame support
+      setTopics(
+        renderState.topics?.filter(({ schemaName }) => {
+          return [
+            TWIST_SCHEMA_STAMPED_ROS_1,
+            TWIST_SCHEMA_STAMPED_ROS_2,
+          ].includes(schemaName);
+        }) ?? [],
+      );
 
       // 更换主题颜色
       if (renderState.colorScheme) {
@@ -469,9 +623,17 @@ function VirtualJoystickPanel({ context }: { context: PanelExtensionContext }): 
         fontSize: "12px", 
         color: colorScheme === "light" ? "#666" : "#ccc",
         textAlign: "center",
-        maxWidth: "500px"
+        maxWidth: "600px"
       }}>
-
+        <div style={{ marginBottom: "0.5rem" }}>
+          <strong>Joystick Controls:</strong> Left = Horizontal, Right = Altitude & Yaw
+        </div>
+        <div>
+          <strong>Keyboard Controls:</strong> W/S = Forward/Back, A/D = Left/Right, Q/E = Up/Down, Z/C = Yaw
+        </div>
+        <div style={{ marginTop: "0.5rem", fontSize: "10px", opacity: 0.8 }}>
+          <strong>PX4 Body Frame (NED):</strong> X=North, Y=East, Z=Down
+        </div>
       </div>
     </div>
   );
